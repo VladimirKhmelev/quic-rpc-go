@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/VladimirKhmelev/quic-rpc-go/bench/baseline/h2pool"
+	"github.com/VladimirKhmelev/quic-rpc-go/bench/trace"
 )
 
 // Transport names a variant of the comparison.
@@ -139,12 +140,20 @@ func Dial(t Transport, addr string, tlsConf *tls.Config, options ...ClientOption
 	if len(options) == 1 {
 		o = options[0]
 	}
+	return DialTraced(t, addr, tlsConf, o, nil)
+}
+
+// DialTraced optionally records diagnostic events for supported transports.
+func DialTraced(t Transport, addr string, tlsConf *tls.Config, o ClientOptions, tr *trace.Recorder) (Client, error) {
 	o, err := o.Resolve(t)
 	if err != nil {
 		return nil, err
 	}
 	switch t {
 	case QUIC:
+		if tr != nil {
+			return newRPCClient(tr.QUICDialer(addr, tlsConf), o.MessageLimits), nil
+		}
 		return dialQUIC(addr, tlsConf, o.MessageLimits), nil
 	case GRPCH2:
 		return dialGRPC(addr, tlsConf, o.MessageLimits)
@@ -163,11 +172,16 @@ func Listen(t Transport, addr string, tlsConf *tls.Config, limits ...MessageLimi
 	if err != nil {
 		return nil, err
 	}
+	return ListenTraced(t, addr, tlsConf, l, nil)
+}
+
+// ListenTraced optionally records diagnostic events for supported transports.
+func ListenTraced(t Transport, addr string, tlsConf *tls.Config, l MessageLimits, tr *trace.Recorder) (Server, error) {
 	switch t {
 	case QUIC:
-		return listenQUIC(addr, tlsConf, l)
+		return listenQUIC(addr, tlsConf, l, tr)
 	case GRPCH2, GRPCH2Pool:
-		return listenGRPC(addr, tlsConf, l)
+		return listenGRPC(addr, tlsConf, l, tr)
 	case GRPCH3, ConnectH2:
 		return listenConnect(t, addr, tlsConf, l)
 	}

@@ -423,6 +423,9 @@ type stream struct {
 	sendStream
 }
 
+// StreamID identifies this stream within its QUIC connection.
+func (s *stream) StreamID() quic.StreamID { return s.receiveStream.qs.(*quic.Stream).StreamID() }
+
 func newStream(c *conn, qs *quic.Stream, early bool) *stream {
 	return &stream{receiveStream{c: c, qs: qs}, sendStream{c: c, qs: qs, early: early}}
 }

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/VladimirKhmelev/quic-rpc-go/bench/trace"
 	benchv1 "github.com/VladimirKhmelev/quic-rpc-go/internal/gen/bench/v1"
 	"github.com/VladimirKhmelev/quic-rpc-go/internal/gen/bench/v1/benchv1quic"
 	"github.com/VladimirKhmelev/quic-rpc-go/rpc"
 	"github.com/VladimirKhmelev/quic-rpc-go/rpc/codes"
+	"github.com/VladimirKhmelev/quic-rpc-go/rpc/metadata"
 	rpcstatus "github.com/VladimirKhmelev/quic-rpc-go/rpc/status"
 )
 
@@ -54,9 +56,13 @@ func echo[S interface {
 type quicService struct {
 	responses
 	benchv1quic.UnimplementedBenchServer
+	trace *trace.Recorder
 }
 
-func (s quicService) Call(_ context.Context, req *benchv1.CallRequest) (*benchv1.CallResponse, error) {
+func (s quicService) Call(ctx context.Context, req *benchv1.CallRequest) (*benchv1.CallResponse, error) {
+	if s.trace != nil {
+		defer s.trace.ServerCall(metadata.ValueFromIncomingContext(ctx, trace.CallHeader))()
+	}
 	payload, err := s.response(req.GetResponseSize())
 	if err != nil {
 		return nil, rpcstatus.Error(codes.InvalidArgument, err.Error())

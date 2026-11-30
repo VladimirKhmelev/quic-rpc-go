@@ -44,6 +44,9 @@ type Config struct {
 	// starts, PhaseMeasure after Warmup and PhaseEnd after Measure. The
 	// calls still in flight at PhaseEnd are waited for after it.
 	OnPhase func(Phase)
+	// ObserveCall optionally marks unary calls for diagnostic traces. The
+	// returned callback runs at completion with the final status code.
+	ObserveCall func(context.Context, int, Event) (context.Context, func(uint32))
 }
 
 // Phase is a part of a run.
@@ -171,8 +174,16 @@ func (r *runner) call(ctx context.Context, c common.Client, seq int, ev Event) R
 	due := r.start.Add(ev.At)
 	ctx, cancel := context.WithDeadline(ctx, due.Add(r.timeout))
 	defer cancel()
+	var finish func(uint32)
+	if r.cfg.ObserveCall != nil {
+		ctx, finish = r.cfg.ObserveCall(ctx, seq, ev)
+	}
 	n, err := c.Call(ctx, payload(ev.ReqSize), ev.RespSize)
-	return r.record(seq, ev, time.Since(due), common.Code(err), n)
+	elapsed, code := time.Since(due), common.Code(err)
+	if finish != nil {
+		finish(code)
+	}
+	return r.record(seq, ev, elapsed, code, n)
 }
 
 // reconnect sets up connection ev.Conn and makes its calls on it at once.
