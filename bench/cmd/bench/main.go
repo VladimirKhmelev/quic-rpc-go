@@ -65,11 +65,13 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/VladimirKhmelev/quic-rpc-go/bench/common"
 	"github.com/VladimirKhmelev/quic-rpc-go/bench/loadgen"
+	"github.com/VladimirKhmelev/quic-rpc-go/bench/trace"
 	"github.com/VladimirKhmelev/quic-rpc-go/internal/certs"
 	"github.com/VladimirKhmelev/quic-rpc-go/testbed/netns"
 	"github.com/VladimirKhmelev/quic-rpc-go/testbed/scenarios"
@@ -83,6 +85,7 @@ const usage = `usage:
   bench run -transport quic|grpc-h2|grpc-h2-pool|grpc-h3|connect-h2 -load NAME [-profile NAME] [-tcp SETUP] [-seed N]
             [-warmup D] [-duration D] [-timeout D] [-server-cpus LIST] [-client-cpus LIST]
             [-gomaxprocs N] [-profiles FILE] [-loads FILE] [-strict] [-pool-size N] [-out DIR]
+  bench trace [run flags] -out DIR [-drop-one] [-quic-window BYTES]
   bench series -matrix FILE [-out DIR] [-strict] [-check=false] [-dry-run]
                [-bench BIN] [-testbed BIN]
 `
@@ -125,6 +128,7 @@ func run(args []string) (int, error) {
 		transport := fs.String("transport", "", "serve with `TRANSPORT`: quic, grpc-h2, grpc-h2-pool, grpc-h3 or connect-h2")
 		addr := fs.String("addr", "", "listen on `HOST:PORT`")
 		certsDir := fs.String("certs", "", "read the certificates from `DIR`")
+		traceDir := fs.String("trace-dir", "", "record diagnostic events in `DIR` (orchestrator)")
 		var limits common.MessageLimits
 		messageFlags(fs, &limits)
 		if err := fs.Parse(args[1:]); err != nil {
@@ -141,10 +145,13 @@ func run(args []string) (int, error) {
 		if err != nil {
 			return 2, fmt.Errorf("%w: %w", errUsage, err)
 		}
-		return serve(t, *addr, *certsDir, limits)
+		return serve(t, *addr, *certsDir, limits, *traceDir)
 	case "load":
 		var c loadConfig
 		fs.BoolVar(&c.phaseAck, "phase-ack", false, "wait for CPU sampling acknowledgements on stdin (orchestrator)")
+		fs.StringVar(&c.traceDir, "trace-dir", "", "record diagnostic events in `DIR` (orchestrator)")
+		fs.BoolVar(&c.traceStartAck, "trace-start-ack", false, "wait for the single loss rule to be armed (orchestrator)")
+		fs.Uint64Var(&c.quicWindow, "quic-window", 0, "fixed client QUIC receive window in bytes (diagnostic only)")
 		messageFlags(fs, &c.limits)
 		fs.StringVar(&c.transport, "transport", "", "call with `TRANSPORT`: quic, grpc-h2, grpc-h2-pool, grpc-h3 or connect-h2")
 		fs.StringVar(&c.addr, "addr", "", "call the server at `HOST:PORT`")
@@ -167,9 +174,17 @@ func run(args []string) (int, error) {
 		if err := checkPoolFlag(fs); err != nil {
 			return 2, err
 		}
+		if c.traceStartAck && (c.traceDir == "" || c.phaseAck) {
+			return 2, fmt.Errorf("%w: -trace-start-ack needs -trace-dir and cannot be combined with -phase-ack", errUsage)
+		}
 		return load(c)
-	case "run":
+	case "run", "trace":
 		var c runConfig
+		if args[0] == "trace" {
+			c.trace = true
+			fs.BoolVar(&c.dropOne, "drop-one", false, "drop one full-sized server response packet after connection setup")
+			fs.Uint64Var(&c.quicWindow, "quic-window", 0, "fixed client QUIC receive window in bytes")
+		}
 		messageFlags(fs, &c.limits)
 		fs.StringVar(&c.transport, "transport", "", "serve and call with `TRANSPORT`: quic, grpc-h2, grpc-h2-pool, grpc-h3 or connect-h2")
 		fs.StringVar(&c.load, "load", "", "run load profile `NAME`")
@@ -191,7 +206,7 @@ func run(args []string) (int, error) {
 			return 2, nil // flag has printed the error
 		}
 		if c.load == "" || fs.NArg() != 0 {
-			return 2, fmt.Errorf("%w: run needs -transport and -load", errUsage)
+			return 2, fmt.Errorf("%w: %s needs -transport and -load", errUsage, args[0])
 		}
 		if err := checkPoolFlag(fs); err != nil {
 			return 2, err
@@ -229,6 +244,8 @@ type runConfig struct {
 	gomaxprocs                                          int
 	strict                                              bool
 	poolSize                                            int
+	trace, dropOne                                      bool
+	quicWindow                                          uint64
 }
 
 // loadConfig is the command line of load.
@@ -238,6 +255,9 @@ type loadConfig struct {
 	transport, addr, certs, profile, loads, out string
 	cfg                                         loadgen.Config
 	poolSize                                    int
+	traceDir                                    string
+	traceStartAck                               bool
+	quicWindow                                  uint64
 }
 
 func messageFlags(fs *flag.FlagSet, limits *common.MessageLimits) {
@@ -256,7 +276,7 @@ func checkPoolFlag(fs *flag.FlagSet) error {
 	return err
 }
 
-func load(c loadConfig) (int, error) {
+func load(c loadConfig) (code int, retErr error) {
 	t, err := common.ParseTransport(c.transport)
 	if err != nil {
 		return 2, fmt.Errorf("%w: %w", errUsage, err)
@@ -287,20 +307,47 @@ func load(c loadConfig) (int, error) {
 	ev := newEvents(os.Stdout)
 	tlsConf := p.Client.Clone()
 	tlsConf.VerifyConnection = ev.verify
+	var tr *trace.Recorder
+	if c.traceDir != "" {
+		tr, err = trace.Open(c.traceDir, "client", c.quicWindow)
+		if err != nil {
+			return 1, err
+		}
+		defer func() { retErr = errors.Join(retErr, tr.Close()) }()
+		tlsConf, err = tr.TLS(tlsConf)
+		if err != nil {
+			return 1, err
+		}
+	}
 	c.cfg.MessageLimits = options.MessageLimits
-	c.cfg.Dial = func() (common.Client, error) { return common.Dial(t, c.addr, tlsConf, options) }
+	c.cfg.Dial = func() (common.Client, error) { return common.DialTraced(t, c.addr, tlsConf, options, tr) }
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	var phaseErr error
 	ack := bufio.NewReader(os.Stdin)
+	followAck := func() {
+		line, err := ack.ReadString('\n')
+		if err != nil || line != "ok\n" {
+			phaseErr = errors.New("load: missing orchestrator acknowledgement")
+			stop()
+		}
+	}
+	if tr != nil {
+		var arm sync.Once
+		c.cfg.ObserveCall = func(ctx context.Context, seq int, call loadgen.Event) (context.Context, func(uint32)) {
+			if c.traceStartAck && call.Kind == loadgen.KindHeavy {
+				arm.Do(func() {
+					ev.print(event{ArmDrop: true})
+					followAck()
+				})
+			}
+			return tr.Begin(ctx, seq, string(call.Kind))
+		}
+	}
 	c.cfg.OnPhase = func(phase loadgen.Phase) {
 		ev.phase(phase)
 		if c.phaseAck && (phase == loadgen.PhaseMeasure || phase == loadgen.PhaseEnd) {
-			line, err := ack.ReadString('\n')
-			if err != nil || line != "ok\n" {
-				phaseErr = errors.New("load: missing CPU sampling acknowledgement")
-				stop()
-			}
+			followAck()
 		}
 	}
 	records, runErr := loadgen.Run(ctx, c.cfg)
@@ -319,7 +366,7 @@ func load(c loadConfig) (int, error) {
 	return 0, runErr
 }
 
-func serve(t common.Transport, addr, certsDir string, limits common.MessageLimits) (int, error) {
+func serve(t common.Transport, addr, certsDir string, limits common.MessageLimits, traceDir string) (code int, retErr error) {
 	b, err := certs.Load(certsDir)
 	if err != nil {
 		return 1, err
@@ -330,7 +377,16 @@ func serve(t common.Transport, addr, certsDir string, limits common.MessageLimit
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	srv, err := common.Listen(t, addr, p.Server, limits)
+	defer signal.Stop(stop)
+	var tr *trace.Recorder
+	if traceDir != "" {
+		tr, err = trace.Open(traceDir, "server", 0)
+		if err != nil {
+			return 1, err
+		}
+		defer func() { retErr = errors.Join(retErr, tr.Close()) }()
+	}
+	srv, err := common.ListenTraced(t, addr, p.Server, limits, tr)
 	if err != nil {
 		return 1, err
 	}

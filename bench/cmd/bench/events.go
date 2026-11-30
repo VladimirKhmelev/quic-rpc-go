@@ -13,8 +13,9 @@ import (
 // to follow: a phase of the load generator, or the TLS of a connection
 // unlike those before it.
 type event struct {
-	Phase loadgen.Phase `json:"phase,omitempty"`
-	TLS   *tlsInfo      `json:"tls,omitempty"`
+	Phase   loadgen.Phase `json:"phase,omitempty"`
+	TLS     *tlsInfo      `json:"tls,omitempty"`
+	ArmDrop bool          `json:"arm_drop,omitempty"`
 }
 
 // tlsInfo is what a connection negotiated (GEN-7).
