@@ -4,6 +4,7 @@
     python -m qrpcplots report DIR [-o OUT]      tables, figures and report.md from them
     python -m qrpcplots micro DIR [-o OUT]       memory and first-reply benchmark report
     python -m qrpcplots main DIR [-o OUT] [--micro Q04]   main-series report from raw data
+    python -m qrpcplots traces DIR [-o OUT] [--tshark BIN]   diagnostic timelines
 
 ingest writes into SERIES/analysis by default, report into DIR.
 """
@@ -14,7 +15,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import data, main_report, micro, report
+from . import data, main_report, micro, report, trace_report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
     series.add_argument("dir", type=Path)
     series.add_argument("-o", "--out", type=Path)
     series.add_argument("--micro", type=Path, help="optional completed Q-04 microbenchmark collection")
+    traces = commands.add_parser("traces", help="correlate diagnostic packets and RPC events")
+    traces.add_argument("dir", type=Path)
+    traces.add_argument("-o", "--out", type=Path)
+    traces.add_argument("--tshark", default="tshark", help="decoder for TLS-protected HTTP/2 captures")
     args = parser.parse_args(argv)
 
     if args.command == "ingest":
@@ -55,6 +60,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         for path in paths:
             print(f"qrpcplots: wrote {path}", file=sys.stderr)
+        return 0
+    if args.command == "traces":
+        try:
+            path = trace_report.report(args.dir, args.out, args.tshark)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"qrpcplots traces: {exc}", file=sys.stderr)
+            return 1
+        print(f"qrpcplots: wrote {path}", file=sys.stderr)
         return 0
     runs, calls = data.read_tables(args.dir)
     for path in report.report(runs, calls, args.out or args.dir):
