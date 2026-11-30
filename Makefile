@@ -30,6 +30,8 @@ SERIES   ?=
 ANALYSIS ?= $(if $(SERIES),$(SERIES)/analysis)
 MAIN_SERIES ?=
 MAIN_MICRO  ?=
+TRACE_SERIES ?=
+TSHARK      ?= tshark
 # The Python of the analysis, with the packages of requirements.txt.
 VENV      := .venv
 PLOTS_RUN := PYTHONPATH=analysis/plots $(VENV)/bin/python
@@ -49,7 +51,7 @@ ROOT_MODULE := github.com/VladimirKhmelev/quic-rpc-go
 PLUGIN_TESTDATA := rpc/cmd/protoc-gen-rpcquic/testdata
 PLUGIN_PROTOS   := echo/v1/echo.proto
 
-.PHONY: all check test vet lint fmt-check tidy-check fuzz proto proto-check proto-check-go proto-check-descriptors testbed-shell testbed-check host-setup host-restore bench-run bench-series bench-pilot bench-micro plots plots-main plots-test
+.PHONY: all check test vet lint fmt-check tidy-check fuzz proto proto-check proto-check-go proto-check-descriptors testbed-shell testbed-check host-setup host-restore bench-run bench-series bench-pilot bench-micro bench-traces plots plots-main plots-traces plots-test
 
 all: check
 
@@ -117,6 +119,15 @@ plots-main: $(VENV)/.installed
 # Memory controls and three TLS reconnect modes; no host tuning or Docker.
 bench-micro: $(VENV)/.installed
 	$(PLOTS_RUN) scripts/microbench.py $(MICROFLAGS)
+
+bench-traces:
+	@test -n "$(TRACE_SERIES)" && test ! -e "$(TRACE_SERIES)" || { echo "bench-traces needs a new TRACE_SERIES=DIR"; exit 2; }
+	go build -o bin/bench ./bench/cmd/bench
+	sh scripts/trace-cases.sh bin/bench "$(TRACE_SERIES)"
+
+plots-traces: $(VENV)/.installed
+	@test -n "$(TRACE_SERIES)" || { echo "plots-traces needs TRACE_SERIES=DIR"; exit 2; }
+	$(PLOTS_RUN) -m qrpcplots traces "$(TRACE_SERIES)" --tshark "$(TSHARK)" $(if $(ANALYSIS),-o "$(ANALYSIS)")
 
 $(VENV)/.installed: analysis/plots/requirements.txt
 	python3 -m venv $(VENV)

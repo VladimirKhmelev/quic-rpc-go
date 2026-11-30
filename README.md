@@ -218,6 +218,7 @@ Connect-go и его генератор закреплены в корневом
 - [Стенд](docs/testbed.md): топология, профили сети, как устроены воздействия, самопроверка.
 - [Методика](docs/methodology.md): выравнивание TCP и QUIC, нагрузка, окружение серий, прогон, серия, анализ.
 - [Основная серия](docs/main-series.md): матрицы, покрытие гипотез, бюджет и команды воспроизведения.
+- [Диагностические трассы](docs/traces.md) для разбора потерь, потоков и окон управления потоком.
 - [Гипотезы](docs/hypotheses.md): гипотезы, пороги и правила вердиктов, зафиксированные до основной серии.
 - [Пилот](docs/pilot.md): проверка методики на малой матрице и первые результаты.
 - [Схема данных](data/schema.md): формат сырых данных прогонов и серий, таблиц анализа и пилотных данных.
@@ -239,6 +240,8 @@ make bench-series MATRIX=my.yaml SERIESFLAGS=-dry-run   # план серии п
 make bench-micro          # RPC в памяти и три режима TLS; отдельные данные в out/
 make plots SERIES=out/…   # таблицы, рисунки и сводка серии в out/…/analysis
 make plots-main MAIN_SERIES=out/main  # вердикты H1–H6 и графики по сырым матрицам Q-05
+make bench-traces TRACE_SERIES=out/traces  # отдельные прогоны с qlog и pcap
+make plots-traces TRACE_SERIES=out/traces  # события RPC и временные диаграммы
 make plots ANALYSIS=data/pilot   # пересобрать данные пилота (calls.parquet — из релиза)
 make plots-test           # тесты анализа
 ```

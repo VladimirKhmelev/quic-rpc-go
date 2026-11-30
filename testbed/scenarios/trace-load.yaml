@@ -1,0 +1,9 @@
+loads:
+  - name: overlap
+    description: Тяжёлый ответ рядом с мелкими RPC, диагностическая трасса
+    small: {rate: 100, min_size: 128, max_size: 128}
+    heavy: {size: 262144, every: 1s}
+
+  - name: large-response
+    description: Один ответ 1 МиБ за короткое диагностическое окно
+    heavy: {size: 1048576, every: 1s}

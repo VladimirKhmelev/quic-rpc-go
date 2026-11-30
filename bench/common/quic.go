@@ -10,6 +10,9 @@ import (
 	"net"
 	"sync"
 
+	"github.com/quic-go/quic-go"
+
+	"github.com/VladimirKhmelev/quic-rpc-go/bench/trace"
 	benchv1 "github.com/VladimirKhmelev/quic-rpc-go/internal/gen/bench/v1"
 	"github.com/VladimirKhmelev/quic-rpc-go/internal/gen/bench/v1/benchv1quic"
 	"github.com/VladimirKhmelev/quic-rpc-go/rpc"
@@ -156,8 +159,12 @@ type quicServer struct {
 	addr net.Addr
 }
 
-func listenQUIC(addr string, tlsConf *tls.Config, limits MessageLimits) (*quicServer, error) {
-	l, err := rpcquic.Listen(addr, tlsConf, nil)
+func listenQUIC(addr string, tlsConf *tls.Config, limits MessageLimits, tr *trace.Recorder) (*quicServer, error) {
+	var config *quic.Config
+	if tr != nil {
+		config = tr.QUICConfig()
+	}
+	l, err := rpcquic.Listen(addr, tlsConf, config)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +173,7 @@ func listenQUIC(addr string, tlsConf *tls.Config, limits MessageLimits) (*quicSe
 		opts = append(opts, rpc.MaxSendMsgSize(limits.MaxSendMsgBytes))
 	}
 	s := rpc.NewServer(opts...)
-	benchv1quic.RegisterBenchServer(s, quicService{responses: newResponses(limits)})
+	benchv1quic.RegisterBenchServer(s, quicService{responses: newResponses(limits), trace: tr})
 	go func() { _ = s.Serve(l) }()
 	return &quicServer{srv: s, addr: l.Addr()}, nil
 }

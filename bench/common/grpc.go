@@ -9,10 +9,12 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/VladimirKhmelev/quic-rpc-go/bench/baseline/h2"
 	"github.com/VladimirKhmelev/quic-rpc-go/bench/baseline/h2pool"
+	"github.com/VladimirKhmelev/quic-rpc-go/bench/trace"
 	benchv1 "github.com/VladimirKhmelev/quic-rpc-go/internal/gen/bench/v1"
 )
 
@@ -112,9 +114,13 @@ func grpcError(err error) error {
 type grpcService struct {
 	responses
 	benchv1.UnimplementedBenchServer
+	trace *trace.Recorder
 }
 
-func (s grpcService) Call(_ context.Context, req *benchv1.CallRequest) (*benchv1.CallResponse, error) {
+func (s grpcService) Call(ctx context.Context, req *benchv1.CallRequest) (*benchv1.CallResponse, error) {
+	if s.trace != nil {
+		defer s.trace.ServerCall(metadata.ValueFromIncomingContext(ctx, trace.CallHeader))()
+	}
 	payload, err := s.response(req.GetResponseSize())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -131,7 +137,7 @@ type grpcServer struct {
 	addr net.Addr
 }
 
-func listenGRPC(addr string, tlsConf *tls.Config, limits MessageLimits) (*grpcServer, error) {
+func listenGRPC(addr string, tlsConf *tls.Config, limits MessageLimits, tr *trace.Recorder) (*grpcServer, error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -141,7 +147,7 @@ func listenGRPC(addr string, tlsConf *tls.Config, limits MessageLimits) (*grpcSe
 		opts = append(opts, grpc.MaxSendMsgSize(limits.MaxSendMsgBytes))
 	}
 	s := h2.NewServer(tlsConf, opts...)
-	benchv1.RegisterBenchServer(s, grpcService{responses: newResponses(limits)})
+	benchv1.RegisterBenchServer(s, grpcService{responses: newResponses(limits), trace: tr})
 	go func() { _ = s.Serve(l) }()
 	return &grpcServer{srv: s, addr: l.Addr()}, nil
 }

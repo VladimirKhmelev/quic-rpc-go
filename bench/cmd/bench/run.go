@@ -44,6 +44,7 @@ type runner struct {
 	logs                   []*os.File
 	meta                   meta
 	options                common.ClientOptions
+	trace                  traceMeta
 }
 
 // benchRun runs the server and the load generator in the testbed and
@@ -99,6 +100,28 @@ func (r *runner) parse() (int, error) {
 	if err := r.load.Validate(r.options.MessageLimits); err != nil {
 		return 2, fmt.Errorf("%w: %w", errUsage, err)
 	}
+	if r.c.trace {
+		if r.c.out == "" {
+			return 2, fmt.Errorf("%w: trace needs -out", errUsage)
+		}
+		switch r.transport {
+		case common.QUIC, common.GRPCH2, common.GRPCH2Pool:
+		default:
+			return 2, fmt.Errorf("%w: trace does not support %s", errUsage, r.transport)
+		}
+		if r.load.Echo != nil || r.load.Reconnect != nil || r.load.Bulk != nil || r.network.Outage != (netns.Outage{}) {
+			return 2, fmt.Errorf("%w: trace needs a unary profile without periodic outages", errUsage)
+		}
+		if r.c.dropOne && (r.network.Loss != 0 || r.network.Reorder != 0 || r.load.Heavy == nil) {
+			return 2, fmt.Errorf("%w: -drop-one needs a heavy response and a network without random loss or reordering", errUsage)
+		}
+		if r.c.quicWindow > 0 && (r.transport != common.QUIC || r.c.quicWindow > 1<<30) {
+			return 2, fmt.Errorf("%w: -quic-window needs QUIC and at most 1 GiB", errUsage)
+		}
+		if r.c.measure > 2*time.Minute || r.c.warmup > 2*time.Minute || r.c.timeout > 2*time.Minute {
+			return 2, fmt.Errorf("%w: trace duration, warmup and timeout may be at most 2 minutes each", errUsage)
+		}
+	}
 	if r.c.strict {
 		if problems := env.Machine("/").Problems(); len(problems) > 0 {
 			for _, p := range problems {
@@ -131,7 +154,7 @@ func (r *runner) parse() (int, error) {
 	return 0, nil
 }
 
-func (r *runner) run(ctx context.Context) (int, error) {
+func (r *runner) run(ctx context.Context) (code int, retErr error) {
 	id := fmt.Sprintf("%s-%s-%s-%s-s%d", time.Now().UTC().Format("20060102T150405Z"), r.transport, r.network.Name, r.load.Name, r.c.seed)
 	r.dir = r.c.out
 	if r.dir == "" {
@@ -141,7 +164,11 @@ func (r *runner) run(ctx context.Context) (int, error) {
 		return 1, err
 	}
 	// Mkdir fails if the directory exists: runs never mix.
-	if err := os.Mkdir(r.dir, 0o755); err != nil { //nolint:gosec // results, not secrets
+	mode := os.FileMode(0o755)
+	if r.c.trace {
+		mode = 0o700
+	}
+	if err := os.Mkdir(r.dir, mode); err != nil { //nolint:gosec // trace directories are private
 		return 1, err
 	}
 	defer func() {
@@ -161,6 +188,13 @@ func (r *runner) run(ctx context.Context) (int, error) {
 		return 1, err
 	}
 	defer func() { _ = s.Down(context.Background()) }()
+	var captures []*capture
+	defer func() {
+		for _, c := range captures {
+			_, err := c.stop()
+			retErr = errors.Join(retErr, err)
+		}
+	}()
 	e, err := env.Collect(ctx, r.tcp)
 	if err != nil {
 		return 1, err
@@ -184,6 +218,16 @@ func (r *runner) run(ctx context.Context) (int, error) {
 		return 1, err
 	}
 	addr := netip.AddrPortFrom(netns.ServerAddr, serverPort).String()
+	if r.c.trace {
+		r.trace = traceMeta{Version: 1, DropOne: r.c.dropOne, QUICWindow: r.c.quicWindow, Captures: map[string]captureStats{}}
+		for _, side := range []netns.End{netns.Links[0].A, netns.Links[1].B} {
+			p, err := startCapture(side, r.dir)
+			if err != nil {
+				return 1, err
+			}
+			captures = append(captures, p)
+		}
+	}
 	srv, err := r.startServer(addr, certsDir)
 	if err != nil {
 		return 1, err
@@ -192,14 +236,40 @@ func (r *runner) run(ctx context.Context) (int, error) {
 	if err := errors.Join(loadErr, srv.stop()); err != nil {
 		return 1, err
 	}
+	var captureErr error
+	for _, c := range captures {
+		stats, err := c.stop()
+		captureErr = errors.Join(captureErr, err)
+		r.trace.Captures[c.side.NS] = stats
+	}
+	captures = nil
+	if captureErr != nil {
+		return 1, captureErr
+	}
+	if r.c.dropOne {
+		r.trace.Drops, err = netns.ResponseDrops(ctx)
+		if err != nil {
+			return 1, err
+		}
+		if r.trace.Drops != 1 {
+			return 1, fmt.Errorf("router dropped %d packets, want exactly one", r.trace.Drops)
+		}
+	}
 	if err := r.summarize(); err != nil {
 		return 1, err
 	}
-	data, err := json.MarshalIndent(r.meta, "", "  ")
+	var result any = r.meta
+	name := "meta.json"
+	if r.c.trace {
+		name = "trace.json"
+		r.trace.Run = r.meta
+		result = r.trace
+	}
+	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return 1, err
 	}
-	if err := os.WriteFile(filepath.Join(r.dir, "meta.json"), append(data, '\n'), 0o644); err != nil { //nolint:gosec // results, not secrets
+	if err := os.WriteFile(filepath.Join(r.dir, name), append(data, '\n'), 0o644); err != nil { //nolint:gosec // results, not secrets
 		return 1, err
 	}
 	fmt.Fprint(os.Stderr, loadgen.FormatSummary(r.meta.Results.Kinds))
@@ -256,7 +326,11 @@ type server struct {
 
 // startServer starts the server and waits until it listens.
 func (r *runner) startServer(addr, certsDir string) (*server, error) {
-	cmd, err := r.command(netns.Server, r.serverCPUs, "server.log", append([]string{"server", "-transport", string(r.transport), "-addr", addr, "-certs", certsDir}, messageArgs(r.options.MessageLimits)...)...)
+	args := append([]string{"server", "-transport", string(r.transport), "-addr", addr, "-certs", certsDir}, messageArgs(r.options.MessageLimits)...)
+	if r.c.trace {
+		args = append(args, "-trace-dir", r.dir)
+	}
+	cmd, err := r.command(netns.Server, r.serverCPUs, "server.log", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -358,6 +432,12 @@ func (r *runner) runLoad(ctx context.Context, s *netns.Stand, server int, addr, 
 	if r.load.Bulk != nil {
 		args = append(args, "-phase-ack")
 	}
+	if r.c.trace {
+		args = append(args, "-trace-dir", r.dir, "-quic-window", strconv.FormatUint(r.c.quicWindow, 10))
+		if r.c.dropOne {
+			args = append(args, "-trace-start-ack")
+		}
+	}
 	client, err := r.command(netns.Client, r.clientCPUs, "client.log", args...)
 	if err != nil {
 		return err
@@ -367,7 +447,7 @@ func (r *runner) runLoad(ctx context.Context, s *netns.Stand, server int, addr, 
 		return err
 	}
 	var ack io.WriteCloser
-	if r.load.Bulk != nil {
+	if r.load.Bulk != nil || r.c.dropOne {
 		ack, err = client.StdinPipe()
 		if err != nil {
 			return err
@@ -405,6 +485,16 @@ func (r *runner) runLoad(ctx context.Context, s *netns.Stand, server int, addr, 
 		switch {
 		case ev.TLS != nil:
 			r.meta.TLS = append(r.meta.TLS, *ev.TLS)
+		case ev.ArmDrop && r.c.dropOne:
+			protocol := "tcp"
+			if r.transport == common.QUIC {
+				protocol = "udp"
+			}
+			followErr = netns.ArmSingleResponseDrop(ctx, protocol, serverPort)
+			if followErr == nil {
+				r.trace.Armed = time.Now().UnixNano()
+				_, followErr = fmt.Fprintln(ack, "ok")
+			}
 		case ev.Phase == loadgen.PhaseWarmup:
 			start = time.Now()
 			r.meta.Client, followErr = r.processMeta(client.Process.Pid, r.clientCPUs)
@@ -418,7 +508,7 @@ func (r *runner) runLoad(ctx context.Context, s *netns.Stand, server int, addr, 
 			last, followErr = takeSample(server, client.Process.Pid)
 			stopOutages()
 		}
-		if followErr == nil && ack != nil && (ev.Phase == loadgen.PhaseMeasure || ev.Phase == loadgen.PhaseEnd) {
+		if followErr == nil && r.load.Bulk != nil && (ev.Phase == loadgen.PhaseMeasure || ev.Phase == loadgen.PhaseEnd) {
 			_, followErr = fmt.Fprintln(ack, "ok")
 		}
 	}
